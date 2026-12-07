@@ -1,0 +1,314 @@
+import http from "node:http";
+import {timingSafeEqual,randomBytes,createHmac,scryptSync,createCipheriv,createDecipheriv} from "node:crypto";
+import {readFile,writeFile,mkdir,stat} from "node:fs/promises";
+import path from "node:path";
+import {fileURLToPath} from "node:url";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const PORT = Number(process.env.PORT || 8000);
+let API_HOST, API_KEY, VIDEO_MODEL, API_TOKEN;
+const DATA_DIR=process.env.VEHICLEWORKS_DATA_DIR||path.join(ROOT,".data"), ADMIN_FILE=path.join(DATA_DIR,"admin.json"), MASTER_FILE=path.join(DATA_DIR,"master.key"), SECRET_FILE=path.join(DATA_DIR,"minimax.enc");
+let adminState=null, masterKey=null;
+const ADMIN_SESSION_MS=8*60*60*1000;
+const RATE_LIMITS = new Map();
+const AUTH_FAILURES = new Map();
+const RATE_WINDOW_MS = 15 * 60 * 1000;
+const MIME = {
+  ".html":"text/html; charset=utf-8", ".js":"text/javascript; charset=utf-8",
+  ".mjs":"text/javascript; charset=utf-8", ".css":"text/css; charset=utf-8",
+  ".json":"application/json", ".svg":"image/svg+xml", ".png":"image/png",
+  ".jpg":"image/jpeg", ".jpeg":"image/jpeg", ".webp":"image/webp", ".mp4":"video/mp4"
+};
+
+function json(res, status, body) {
+  res.writeHead(status, {"content-type":"application/json; charset=utf-8", "cache-control":"no-store"});
+  res.end(JSON.stringify(body));
+}
+async function bodyJson(req, limit=2_000_000) {
+  const chunks=[]; let size=0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > limit) throw Object.assign(new Error("Request body is too large."), {status:413});
+    chunks.push(chunk);
+  }
+  try { return JSON.parse(Buffer.concat(chunks).toString("utf8")); }
+  catch { throw Object.assign(new Error("Request body must be valid JSON."), {status:400}); }
+}
+function apiError(data, fallback) {
+  const base = data?.base_resp;
+  return base?.status_code && base.status_code !== 0
+    ? `MiniMax API ${base.status_code}: ${base.status_msg || fallback}`
+    : data?.error?.message || data?.message || fallback;
+}
+async function minimax(pathname, options={}) {
+  if (!API_KEY) throw Object.assign(new Error("MiniMax is not configured. Set MINIMAX_API_KEY on the server; never put it in browser code."), {status:503});
+  const response = await fetch(`${API_HOST}${pathname}`, {
+    ...options,
+    headers: {Authorization:`Bearer ${API_KEY}`, "Content-Type":"application/json", ...(options.headers||{})}
+  });
+  const data = await response.json().catch(()=>({}));
+  if (!response.ok) throw Object.assign(new Error(apiError(data, `MiniMax returned HTTP ${response.status}.`)), {status:response.status});
+  if (data?.base_resp?.status_code && data.base_resp.status_code !== 0)
+    throw Object.assign(new Error(apiError(data, "MiniMax request failed.")), {status:502});
+  return data;
+}
+function clientAddress(req) {
+  const address = req.socket.remoteAddress || "";
+  return address.startsWith("::ffff:") ? address.slice(7) : address;
+}
+function setBounded(map,key,value,maxEntries=5000) {
+  if (!map.has(key) && map.size >= maxEntries) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey !== undefined) map.delete(oldestKey);
+  }
+  map.set(key,value);
+}
+function authorizeGeneration(req,res) {
+  if(validAdminSession(req))return true;
+  // Optional legacy bearer-token mode remains supported for headless/API clients.
+  if (!API_TOKEN) {
+    json(res,503,{error:"AI generation is disabled until an owner signs in through Settings or VEHICLEWORKS_API_TOKEN is configured."});
+    return false;
+  }
+  const address=clientAddress(req),now=Date.now(),failures=AUTH_FAILURES.get(address);
+  if(failures&&now-failures.startedAt<RATE_WINDOW_MS&&failures.count>=10){res.setHeader("retry-after",String(Math.ceil((failures.startedAt+RATE_WINDOW_MS-now)/1000)));json(res,429,{error:"Too many failed access-token attempts. Try again later."});return false;}
+  const supplied=String(req.headers.authorization||"").replace(/^Bearer\s+/i, ""),suppliedBuffer=Buffer.from(supplied),expectedBuffer=Buffer.from(API_TOKEN);
+  if(suppliedBuffer.length!==expectedBuffer.length||!timingSafeEqual(suppliedBuffer,expectedBuffer)){const current=AUTH_FAILURES.get(address),entry=!current||now-current.startedAt>=RATE_WINDOW_MS?{startedAt:now,count:0}:current;entry.count+=1;setBounded(AUTH_FAILURES,address,entry);json(res,401,{error:"Unauthorized. Enter the VehicleWorks API access token."});return false;}
+  AUTH_FAILURES.delete(address);return true;
+}
+function enforceRateLimit(req,res,kind,limit) {
+  const key = `${kind}:${clientAddress(req)}`;
+  const now = Date.now();
+  let entry = RATE_LIMITS.get(key);
+  if (!entry || now - entry.startedAt >= RATE_WINDOW_MS) entry = {startedAt:now,count:0};
+  entry.count += 1;
+  setBounded(RATE_LIMITS,key,entry);
+  if (RATE_LIMITS.size > 5000) {
+    for (const [k,v] of RATE_LIMITS) if (now-v.startedAt >= RATE_WINDOW_MS) RATE_LIMITS.delete(k);
+  }
+  if (entry.count > limit) {
+    res.setHeader("retry-after",String(Math.ceil((entry.startedAt+RATE_WINDOW_MS-now)/1000)));
+    json(res,429,{error:`Rate limit exceeded for ${kind}. Try again later.`});
+    return false;
+  }
+  return true;
+}
+
+
+function safeEqual(a,b){const x=Buffer.from(String(a)),y=Buffer.from(String(b));return x.length===y.length&&timingSafeEqual(x,y);}
+async function readJson(file){try{return JSON.parse(await readFile(file,"utf8"));}catch{return null;}}
+async function writeJson(file,value){await mkdir(DATA_DIR,{recursive:true,mode:0o700});await writeFile(file,JSON.stringify(value,null,2),{mode:0o600});}
+function passwordHash(password,salt){return scryptSync(password,salt,64).toString("hex");}
+function encryptSecret(value){const iv=randomBytes(12),cipher=createCipheriv("aes-256-gcm",masterKey,iv);const encrypted=Buffer.concat([cipher.update(value,"utf8"),cipher.final()]);return {iv:iv.toString("hex"),tag:cipher.getAuthTag().toString("hex"),data:encrypted.toString("hex")};}
+function decryptSecret(record){if(!record)return "";const decipher=createDecipheriv("aes-256-gcm",masterKey,Buffer.from(record.iv,"hex"));decipher.setAuthTag(Buffer.from(record.tag,"hex"));return Buffer.concat([decipher.update(Buffer.from(record.data,"hex")),decipher.final()]).toString("utf8");}
+function cookieValue(req,name){const raw=String(req.headers.cookie||"");for(const part of raw.split(";")){const [k,...v]=part.trim().split("=");if(k===name)return decodeURIComponent(v.join("="));}return "";}
+function sessionToken(payload){const body=Buffer.from(JSON.stringify(payload)).toString("base64url"),sig=createHmac("sha256",masterKey).update(body).digest("base64url");return `${body}.${sig}`;}
+function validAdminSession(req){const token=cookieValue(req,"vw_admin");if(!token)return false;const [body,sig]=token.split(".");if(!body||!sig)return false;const expected=createHmac("sha256",masterKey).update(body).digest("base64url");if(!safeEqual(sig,expected))return false;try{const data=JSON.parse(Buffer.from(body,"base64url").toString());return data.exp>Date.now()&&data.role==="admin";}catch{return false;}}
+function adminCookie(res,token,clear=false){const secure=process.env.NODE_ENV==="production"?"; Secure":"";res.setHeader("Set-Cookie",`vw_admin=${clear?"":encodeURIComponent(token)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${clear?0:Math.floor(ADMIN_SESSION_MS/1000)}${secure}`);}
+function requireAdmin(req,res){if(validAdminSession(req))return true;json(res,401,{error:"Admin sign-in required."});return false;}
+function rejectCrossSite(req,res){const site=req.headers["sec-fetch-site"];if(site==="cross-site"){json(res,403,{error:"Cross-site requests are not allowed."});return true;}return false;}
+async function initAdmin(){await mkdir(DATA_DIR,{recursive:true,mode:0o700});try{masterKey=await readFile(MASTER_FILE);}catch{masterKey=randomBytes(32);await writeFile(MASTER_FILE,masterKey,{mode:0o600,flag:"wx"}).catch(async()=>{masterKey=await readFile(MASTER_FILE);});}adminState=await readJson(ADMIN_FILE);if(!adminState?.passwordHash&&!adminState?.setupHash){const setupCode=randomBytes(24).toString("base64url");adminState={setupHash:createHmac("sha256",masterKey).update(setupCode).digest("hex"),createdAt:new Date().toISOString()};await writeJson(ADMIN_FILE,adminState);console.log("VEHICLEWORKS ADMIN FIRST-RUN SETUP CODE (shown once; save it securely): "+setupCode);}}
+async function handleAdmin(req,res,url){
+ if(rejectCrossSite(req,res))return;
+ if(url.pathname==="/api/admin/status"&&req.method==="GET")return json(res,200,{setupRequired:!adminState?.passwordHash,authenticated:validAdminSession(req),minimaxConfigured:Boolean(API_KEY)});
+ if(url.pathname==="/api/admin/setup"&&req.method==="POST"){
+  if(!enforceRateLimit(req,res,"admin setup",5))return;
+  if(adminState?.passwordHash)return json(res,409,{error:"Admin account is already configured. Sign in instead."});
+  const input=await bodyJson(req,12000),code=String(input.setupCode||""),password=String(input.password||"");
+  const candidate=createHmac("sha256",masterKey).update(code).digest("hex");
+  if(!code||!safeEqual(candidate,adminState?.setupHash||""))return json(res,401,{error:"The first-run setup code is incorrect."});
+  if(password.length<12||password.length>200)return json(res,400,{error:"Choose an admin password between 12 and 200 characters."});
+  const salt=randomBytes(16).toString("hex");adminState={salt,passwordHash:passwordHash(password,salt),createdAt:adminState.createdAt,configuredAt:new Date().toISOString()};await writeJson(ADMIN_FILE,adminState);
+  adminCookie(res,sessionToken({role:"admin",exp:Date.now()+ADMIN_SESSION_MS}));return json(res,200,{ok:true,authenticated:true,minimaxConfigured:Boolean(API_KEY)});
+ }
+ if(url.pathname==="/api/admin/login"&&req.method==="POST"){
+  if(!enforceRateLimit(req,res,"admin login",10))return;
+  const input=await bodyJson(req,12000),password=String(input.password||"");
+  if(!adminState?.passwordHash||!safeEqual(passwordHash(password,adminState.salt),adminState.passwordHash))return json(res,401,{error:"Admin password was not accepted."});
+  adminCookie(res,sessionToken({role:"admin",exp:Date.now()+ADMIN_SESSION_MS}));return json(res,200,{ok:true,authenticated:true,minimaxConfigured:Boolean(API_KEY)});
+ }
+ if(url.pathname==="/api/admin/logout"&&req.method==="POST"){adminCookie(res,"",true);return json(res,200,{ok:true});}
+ if(url.pathname.startsWith("/api/admin/")){
+  if(!requireAdmin(req,res))return;
+  if(url.pathname==="/api/admin/settings"&&req.method==="GET")return json(res,200,{minimaxConfigured:Boolean(API_KEY),apiHost:API_HOST,imageModel:process.env.MINIMAX_IMAGE_MODEL||"image-01",videoModel:VIDEO_MODEL,videoResolution:process.env.MINIMAX_VIDEO_RESOLUTION||"768P"});
+  if(url.pathname==="/api/admin/settings"&&req.method==="PUT"){
+   const input=await bodyJson(req,16000),key=String(input.minimaxApiKey||"").trim(),host=String(input.apiHost||API_HOST).trim().replace(/\/+$/ ,"");
+   if(!/^https:\/\/[a-z0-9.-]+(?::\d+)?$/i.test(host))return json(res,400,{error:"API host must be a valid HTTPS origin."});
+   if(key){if(key.length<12||key.length>500)return json(res,400,{error:"MiniMax API key length is invalid."});await writeJson(SECRET_FILE,encryptSecret(key));API_KEY=key;}
+   API_HOST=host;process.env.MINIMAX_API_HOST=host;
+   if(input.imageModel){process.env.MINIMAX_IMAGE_MODEL=String(input.imageModel).slice(0,80);}
+   if(input.videoModel){VIDEO_MODEL=String(input.videoModel).slice(0,100);process.env.MINIMAX_VIDEO_MODEL=VIDEO_MODEL;}
+   if(input.videoResolution&&["768P","1080P"].includes(input.videoResolution)){process.env.MINIMAX_VIDEO_RESOLUTION=input.videoResolution;}
+   adminState.providerConfig={apiHost:API_HOST,imageModel:process.env.MINIMAX_IMAGE_MODEL||"image-01",videoModel:VIDEO_MODEL,videoResolution:process.env.MINIMAX_VIDEO_RESOLUTION||"768P"};await writeJson(ADMIN_FILE,adminState);
+   return json(res,200,{ok:true,minimaxConfigured:Boolean(API_KEY),...adminState.providerConfig});
+  }
+  if(url.pathname==="/api/admin/test-minimax"&&req.method==="POST"){
+   if(!API_KEY)return json(res,503,{ok:false,error:"Save a MiniMax API key first."});
+   try{const response=await fetch(`${API_HOST}/v1/models`,{headers:{Authorization:`Bearer ${API_KEY}`,accept:"application/json"},signal:AbortSignal.timeout(12000)});const data=await response.json().catch(()=>({}));if(!response.ok)return json(res,502,{ok:false,error:apiError(data,`MiniMax connection test returned HTTP ${response.status}.`)});return json(res,200,{ok:true,message:"MiniMax accepted the API key and responded to the models endpoint."});}catch(error){return json(res,502,{ok:false,error:`Could not verify MiniMax connection: ${error.message}`});}
+  }
+ }
+ return json(res,404,{error:"Admin endpoint not found."});
+}
+
+async function handleImage(req,res) {
+  if (!authorizeGeneration(req,res) || !enforceRateLimit(req,res,"image generation",10)) return;
+  const input=await bodyJson(req);
+  const prompt=String(input.prompt||"").trim();
+  if (!prompt || prompt.length>1500) return json(res,400,{error:"Image prompt is required and must be 1,500 characters or fewer."});
+  const aspectRatio=String(input.aspect_ratio||"1:1");
+  let vehicleIdentity = null;
+  if (input.vehicle !== undefined) {
+    const vehicle = input.vehicle;
+    const year = Number(vehicle?.year);
+    const make = String(vehicle?.make || "").trim();
+    const model = String(vehicle?.model || "").trim();
+    if (!Number.isInteger(year) || year < 1920 || year > new Date().getFullYear()+1 || !make || !model || make.length > 100 || model.length > 160) {
+      return json(res,400,{error:"Vehicle identity must include a 1920–2026 year, make and model."});
+    }
+    vehicleIdentity = {year,make,model,trim:String(vehicle.trim||"").slice(0,120)||null};
+  }
+  if(!["1:1","16:9","4:3","3:2","2:3","3:4","9:16"].includes(aspectRatio)) return json(res,400,{error:"Unsupported image aspect ratio."});
+  const data=await minimax("/v1/image_generation",{method:"POST",body:JSON.stringify({
+    model:process.env.MINIMAX_IMAGE_MODEL||"image-01",
+    prompt, aspect_ratio:aspectRatio, n:1,
+    response_format:"url", prompt_optimizer:true
+  })});
+  const urls=data?.data?.image_urls || [];
+  const image=urls[0] || (data?.data?.image_base64 ? `data:image/png;base64,${data.data.image_base64}` : null);
+  if (!image) return json(res,502,{error:"MiniMax returned no image URL or image data.",details:data});
+  return json(res,200,{provider:"MiniMax",model:process.env.MINIMAX_IMAGE_MODEL||"image-01",image,images:urls,vehicle:vehicleIdentity});
+}
+
+
+
+
+async function handleVideoCreate(req,res) {
+  if (!authorizeGeneration(req,res) || !enforceRateLimit(req,res,"video generation",5)) return;
+  const input=await bodyJson(req);
+  const prompt=String(input.prompt||"").trim();
+  if (!prompt || prompt.length>2000) return json(res,400,{error:"Video prompt is required and must be 2,000 characters or fewer."});
+  const data=await minimax("/v1/video_generation",{method:"POST",body:JSON.stringify({
+    model:VIDEO_MODEL, prompt,
+    ...(VIDEO_MODEL==="MiniMax-Hailuo-02" ? {duration:6,resolution:process.env.MINIMAX_VIDEO_RESOLUTION||"768P"} : {})
+  })});
+  if (!data.task_id) return json(res,502,{error:"MiniMax did not return a video task_id.",details:data});
+  return json(res,200,{task_id:data.task_id,status:data.status||"submitted"});
+}
+async function handleVideoStatus(taskId,res,req) {
+  if (!authorizeGeneration(req,res) || !enforceRateLimit(req,res,"video status",120)) return;
+  if (!/^[A-Za-z0-9_-]{1,160}$/.test(taskId)) return json(res,400,{error:"Invalid video task ID."});
+  const data=await minimax(`/v1/query/video_generation?task_id=${encodeURIComponent(taskId)}`);
+  const status=String(data.status||"").toLowerCase();
+  if (status==="success" || status==="succeeded" || status==="completed") {
+    let url=data.video_url || data.url || null;
+    const fileId=data.file_id || data.file?.file_id;
+    if (!url && fileId) {
+      const file=await minimax(`/v1/files/retrieve?file_id=${encodeURIComponent(fileId)}`);
+      url=file?.file?.download_url || file?.download_url || file?.url || null;
+    }
+    if (!url) return json(res,200,{status:data.status||"Success",failed:false,error:"Video task succeeded, but MiniMax did not return a downloadable URL.",file_id:fileId||null});
+    return json(res,200,{status:data.status||"Success",url,failed:false});
+  }
+  if (status==="fail" || status==="failed" || status==="error")
+    return json(res,200,{status:data.status||"Fail",failed:true,error:data.base_resp?.status_msg||data.message||"Video generation failed."});
+  return json(res,200,{status:data.status||"Processing",failed:false});
+}
+
+const VPIC_CACHE=new Map();
+const VPIC_BASE_URL=(process.env.NHTSA_VPIC_BASE_URL||"https://vpic.nhtsa.dot.gov/api/vehicles").replace(/\/+$/, "");
+async function vpic(pathname) {
+  const cached=VPIC_CACHE.get(pathname);if(cached&&cached.expires>Date.now())return cached.results;
+  let response;try{response=await fetch(`${VPIC_BASE_URL}/${pathname}`,{headers:{accept:"application/json"},signal:AbortSignal.timeout(15000)});}catch(error){throw Object.assign(new Error(`Could not reach NHTSA vPIC: ${error.message}. Check the server internet connection and try again.`),{status:502});}
+  if(!response.ok) throw Object.assign(new Error(`NHTSA vehicle catalog returned HTTP ${response.status}.`),{status:502});
+  const data=await response.json().catch(()=>null);
+  if(!data||!Array.isArray(data.Results)) throw Object.assign(new Error("NHTSA returned an unexpected catalog response."),{status:502});
+  if(VPIC_CACHE.size>1000)VPIC_CACHE.clear();VPIC_CACHE.set(pathname,{results:data.Results,expires:Date.now()+24*60*60*1000});
+  return data.Results;
+}
+async function handleCatalog(req,res,url){
+  const year=Number(url.searchParams.get("year"));
+  if(url.pathname==="/api/catalog/makes"){
+    if(!Number.isInteger(year)||year<1996||year>new Date().getFullYear()+1) return json(res,400,{error:"NHTSA vPIC year-specific model lookup supports 1996 through the current model year. Use the built-in archive for earlier vehicles."});
+    const results=await vpic("GetMakesForVehicleType/car?format=json");
+    return json(res,200,{source:"NHTSA vPIC",lookupYear:year,makeListScope:"All car makes in the vPIC dataset; this make list is not year-filtered.",results:results.map(x=>({id:x.MakeId,name:x.MakeName})).sort((a,b)=>a.name.localeCompare(b.name))});
+  }
+  if(url.pathname==="/api/catalog/models"){
+    const make=String(url.searchParams.get("make")||"").trim();
+    if(!Number.isInteger(year)||year<1996||year>new Date().getFullYear()+1||!make||make.length>100) return json(res,400,{error:"Choose a valid make and model year (1996–current)."});
+    const results=await vpic(`GetModelsForMakeYear/make/${encodeURIComponent(make)}/modelyear/${year}?format=json`);
+    return json(res,200,{source:"NHTSA vPIC",year,make,results:results.map(x=>({id:x.Model_ID,name:x.Model_Name})).sort((a,b)=>a.name.localeCompare(b.name))});
+  }
+  if(url.pathname==="/api/vin"){
+    const vin=String(url.searchParams.get("vin")||"").trim().toUpperCase();
+    const modelYear=url.searchParams.get("modelYear");if(modelYear!==null&&(!/^\d{4}$/.test(modelYear)||Number(modelYear)<1981||Number(modelYear)>new Date().getFullYear()+1))return json(res,400,{error:"Optional VIN model year must be between 1981 and the next model year."});
+    if(!/^[A-HJ-NPR-Z0-9]{17}$/.test(vin)) return json(res,400,{error:"Enter a valid 17-character VIN (I, O and Q are not used)."});
+    const results=await vpic(`DecodeVinValuesExtended/${encodeURIComponent(vin)}?format=json${modelYear?`&modelyear=${modelYear}`:""}`);
+    const row=results[0]||{};
+    if(row.ErrorCode&&String(row.ErrorCode).split(",").some(code=>code.trim()&&code.trim()!=="0")) return json(res,422,{error:row.ErrorText||"VIN could not be decoded.",fields:row});
+    return json(res,200,{source:"NHTSA vPIC VIN decoder",vin,vehicle:{year:Number(row.ModelYear)||null,make:row.Make||null,model:row.Model||null,trim:row.Trim||null,bodyClass:row.BodyClass||null,doors:row.Doors||null,seatRows:row.SeatRows||null,engineCylinders:row.EngineCylinders||null,displacementL:row.DisplacementL||null,engineConfiguration:row.EngineConfiguration||null,engineModel:row.EngineModel||null,engineHP:row.EngineHP||null,engineKW:row.EngineKW||null,engineManufacturer:row.EngineManufacturer||null,fuelType:row.FuelTypePrimary||null,electrificationLevel:row.ElectrificationLevel||null,fuelDeliveryType:row.FuelDeliveryType||null,driveType:row.DriveType||null,transmissionStyle:row.TransmissionStyle||null,transmissionSpeeds:row.TransmissionSpeeds||null,plantCountry:row.PlantCountry||null}});
+  }
+  return json(res,404,{error:"Catalog endpoint not found."});
+}
+
+async function loadEnv() {
+  try {
+    const content=await readFile(path.join(ROOT,".env"),"utf8");
+    for (const line of content.split(/\r?\n/)) {
+      const match=line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/);
+      if (match && process.env[match[1]]===undefined)
+        process.env[match[1]]=match[2].replace(/^(['"])(.*)\1$/,"$2");
+    }
+  } catch {}
+}
+await loadEnv();
+API_HOST = (process.env.MINIMAX_API_HOST || "https://api.minimax.io").replace(/\/+$/, "");
+if(adminState?.providerConfig?.apiHost)API_HOST=adminState.providerConfig.apiHost;
+if(adminState?.providerConfig?.imageModel)process.env.MINIMAX_IMAGE_MODEL=adminState.providerConfig.imageModel;
+if(adminState?.providerConfig?.videoModel)VIDEO_MODEL=adminState.providerConfig.videoModel;
+if(adminState?.providerConfig?.videoResolution)process.env.MINIMAX_VIDEO_RESOLUTION=adminState.providerConfig.videoResolution;
+API_KEY = process.env.MINIMAX_API_KEY || "";
+VIDEO_MODEL = process.env.MINIMAX_VIDEO_MODEL || "MiniMax-Hailuo-02";
+API_TOKEN = process.env.VEHICLEWORKS_API_TOKEN || "";
+await initAdmin();
+try{const savedKey=decryptSecret(await readJson(SECRET_FILE));if(savedKey)API_KEY=savedKey;}catch(error){console.error("Could not decrypt saved MiniMax key. Restore the .data directory backup:",error.message);}
+if (API_TOKEN && Buffer.byteLength(API_TOKEN) < 32) {
+  console.error("VEHICLEWORKS_API_TOKEN must be at least 32 bytes. Generate one with: openssl rand -hex 32");
+  process.exit(1);
+}
+
+const server=http.createServer(async(req,res)=>{
+  try {
+    const url=new URL(req.url,"http://localhost");
+    if(url.pathname.startsWith("/api/admin/"))return await handleAdmin(req,res,url);
+    if (url.pathname==="/api/health") return json(res,200,{ok:true,app:"VehicleWorks Integrated",minimaxConfigured:Boolean(API_KEY),generationAccessConfigured:Boolean(API_TOKEN),vehicleCatalog:{provider:"NHTSA vPIC",vinDecoding:true,vinYears:"1981-current",modelLookupYears:"1996-current",baseUrl:VPIC_BASE_URL}});
+    if (["/api/catalog/makes","/api/catalog/models","/api/vin"].includes(url.pathname) && req.method==="GET") {
+      if (!enforceRateLimit(req,res,"NHTSA catalog",120)) return;
+      return await handleCatalog(req,res,url);
+    }
+    if (url.pathname==="/api/image" && req.method==="POST") return await handleImage(req,res);
+    if (url.pathname==="/api/video" && req.method==="POST") return await handleVideoCreate(req,res);
+    const videoMatch=url.pathname.match(/^\/api\/video\/([^/]+)$/);
+    if (videoMatch && req.method==="GET") return await handleVideoStatus(decodeURIComponent(videoMatch[1]),res,req);
+    if (url.pathname.startsWith("/api/")) return json(res,404,{error:"API endpoint not found."});
+
+    let decodedPath;
+    try { decodedPath = decodeURIComponent(url.pathname); }
+    catch { throw Object.assign(new Error("Invalid path encoding"),{status:400}); }
+    const segments = decodedPath.split("/").filter(Boolean);
+    // Never expose dotfiles, environment files, source-control metadata, or
+    // dependency/configuration files through the static-file server.
+    if (segments.some(segment => segment.startsWith(".")) || /(^|\/)\.env(?:\.|$)/i.test(decodedPath))
+      return json(res,404,{error:"Not found."});
+    let target=path.resolve(ROOT,"."+(decodedPath==="/"?"/index.html":decodedPath));
+    if (!target.startsWith(ROOT+path.sep) && target!==ROOT) throw Object.assign(new Error("Invalid path"),{status:400});
+    let info=await stat(target);
+    if (info.isDirectory()) { target=path.join(target,"index.html"); info=await stat(target); }
+    const content=await readFile(target);
+    res.writeHead(200,{"content-type":MIME[path.extname(target)]||"application/octet-stream","cache-control":"no-store"});
+    res.end(content);
+  } catch(error) {
+    if (!res.headersSent) json(res,error.status||500,{error:error.message||"Server error."});
+    else res.end();
+  }
+});
+server.listen(PORT,"0.0.0.0",()=>console.log(`VehicleWorks available at http://localhost:${PORT}`));
