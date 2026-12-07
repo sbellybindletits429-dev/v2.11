@@ -1,1 +1,19 @@
-rnd_ZcnyiSJoW0j10wFbQaoyQSdDaWtq
+{
+  "name": "vehicleworks-integrated",
+  "version": "2.11.7",
+  "private": true,
+  "description": "Integrated original VehicleWorks garage simulator and modular V2 training workshop",
+  "type": "module",
+  "scripts": {
+    "start": "node server/server.js",
+    "desktop": "electron desktop/main.cjs",
+    "test": "node --test tests/*.test.js",
+    "check": "node --check server/server.js && node --check v2/src/app.js && node --check v2/src/core/vehicle-catalog.js && node --check v2/src/core/vehicle-assets.js && node --check v2/src/core/glb-validation.js && node --check v2/src/core/vehicle-database.js && node --check v2/src/core/vehicle-state.js && node --check v2/src/core/vehicle-architecture.js && node --check v2/src/systems/diagnostics.js && node --check v2/src/systems/engine-workshop.js && node --check v2/src/systems/mechanical-interactions.js && node --check v2/src/systems/advanced-workshop.js && node --check v2/src/systems/vehicle-operations.js && node --check v2/src/systems/vehicle-generator.js && node --check v2/src/ui/render.js && node --check v2/src/rendering/scene.js"
+  },
+  "devDependencies": {
+    "electron": "^35.0.0"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
